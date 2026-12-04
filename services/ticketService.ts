@@ -15,6 +15,12 @@ import {
   where,
   addDoc,
 } from "firebase/firestore";
+import {
+  cacheGet,
+  cacheSet,
+  cacheDelete,
+  CachedCollection,
+} from "./localCache";
 // Firebase storage imports removed since we now use Cloudinary
 
 import {
@@ -233,87 +239,505 @@ const sanitizePayload = (obj: any): any => {
   );
 };
 
-// --- SUBSCRIPTIONS ---
+// --- CACHE & SYNC CONSTANTS ---
+const MASTER_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for mechanics & services
+const CUSTOMERS_FULL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours before full customer re-sync
+const TICKETS_FULL_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days before full branch ticket re-sync
+const DELTA_OVERLAP_MS = 2 * 60 * 1000; // 2-minute clock-skew safety overlap
 
-export const subscribeToTickets = (onUpdate: (tickets: Ticket[]) => void) => {
-  if (!db) return () => {};
-  const q = query(collection(db, "tickets"));
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const tickets = snapshot.docs.map((doc) => {
-        const data = doc.data();
-        let followUpResult = data.followUpResult;
-        if (followUpResult === "Berhasil") {
-          followUpResult = "Selesai";
-        }
-        const activeTimer = data.activeTimer || (data.activeTimerSeconds ? formatTimerDDHHMMSS(data.activeTimerSeconds) : "00:00:00:00");
-        const pauseTimer = data.pauseTimer || (data.pauseTimerSeconds ? formatTimerDDHHMMSS(data.pauseTimerSeconds) : "00:00:00:00");
-        return {
-          id: doc.id,
-          ...data,
-          followUpResult,
-          activeTimer,
-          pauseTimer,
-        } as Ticket;
+const CACHE_KEYS = {
+  ticketsBranch: (branch: Branch) => `tickets_branch_${branch}`,
+  mechanics: "mechanics_all",
+  services: "services_all",
+  customers: "customers_all",
+  ignoredDealpos: "ignored_dealpos_all",
+};
+
+// --- LOCAL MUTATION BUS (keeps historical views fresh with 0 extra reads) ---
+type LocalTicketMutationListener = (
+  ticketId: string,
+  patch: Record<string, any>,
+) => void;
+const localTicketMutationListeners = new Set<LocalTicketMutationListener>();
+
+export const subscribeLocalTicketMutations = (
+  listener: LocalTicketMutationListener,
+) => {
+  localTicketMutationListeners.add(listener);
+  return () => {
+    localTicketMutationListeners.delete(listener);
+  };
+};
+
+const applyPatchToTicket = (ticket: Ticket, patch: Record<string, any>): Ticket => {
+  const next: any = {
+    ...ticket,
+    timestamps: { ...(ticket.timestamps || {}) },
+  };
+  for (const [key, value] of Object.entries(patch)) {
+    if (key.startsWith("timestamps.")) {
+      const subKey = key.slice("timestamps.".length);
+      next.timestamps[subKey] = value;
+    } else if (value === "__DELETE_FIELD__") {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+  }
+  return next as Ticket;
+};
+
+const emitLocalTicketMutation = (
+  ticketId: string,
+  patch: Record<string, any>,
+) => {
+  localTicketMutationListeners.forEach((fn) => {
+    try {
+      fn(ticketId, patch);
+    } catch (e) {
+      console.error("Local ticket mutation listener error:", e);
+    }
+  });
+  // Also patch cached branch collections in background
+  (["mk", "pik"] as Branch[]).forEach(async (b) => {
+    const key = CACHE_KEYS.ticketsBranch(b);
+    const cached = await cacheGet<CachedCollection<Ticket>>(key);
+    if (!cached) return;
+    const idx = cached.items.findIndex((t) => t.id === ticketId);
+    if (idx !== -1) {
+      const nextItems = [...cached.items];
+      nextItems[idx] = applyPatchToTicket(nextItems[idx], patch);
+      await cacheSet(key, {
+        ...cached,
+        items: nextItems,
       });
-      tickets.sort(
-        (a, b) =>
-          new Date(b.timestamps.arrival).getTime() -
-          new Date(a.timestamps.arrival).getTime(),
-      );
-      onUpdate(tickets);
-    },
-    (error) => console.error("Ticket subscription error:", error),
+    }
+  });
+};
+
+const mapTicketDoc = (docSnap: any): Ticket => {
+  const data = docSnap.data();
+  let followUpResult = data.followUpResult;
+  if (followUpResult === "Berhasil") {
+    followUpResult = "Selesai";
+  }
+  const activeTimer =
+    data.activeTimer ||
+    (data.activeTimerSeconds
+      ? formatTimerDDHHMMSS(data.activeTimerSeconds)
+      : "00:00:00:00");
+  const pauseTimer =
+    data.pauseTimer ||
+    (data.pauseTimerSeconds
+      ? formatTimerDDHHMMSS(data.pauseTimerSeconds)
+      : "00:00:00:00");
+  return {
+    id: docSnap.id,
+    ...data,
+    followUpResult,
+    activeTimer,
+    pauseTimer,
+  } as Ticket;
+};
+
+const sortTicketsDesc = (list: Ticket[]): Ticket[] => {
+  return list.sort(
+    (a, b) =>
+      new Date(b.timestamps?.arrival || 0).getTime() -
+      new Date(a.timestamps?.arrival || 0).getTime(),
   );
 };
 
-export const subscribeToMechanics = (
-  onUpdate: (mechanics: MechanicDefinition[]) => void,
+// Silently merge live snapshot tickets into the branch IndexedDB cache if it already exists
+const mergeLiveTicketsIntoBranchCache = async (
+  branch: Branch,
+  liveList: Ticket[],
 ) => {
-  if (!db) return () => {};
-  const q = query(collection(db, "mechanics"));
-  return onSnapshot(q, (snapshot) => {
-    const data = snapshot.docs.map(
-      (doc) => ({ id: doc.id, ...doc.data() }) as MechanicDefinition,
-    );
-    if (data.length === 0) seedFirestoreDefaults();
-    else onUpdate(data);
+  if (liveList.length === 0) return;
+  const key = CACHE_KEYS.ticketsBranch(branch);
+  const cached = await cacheGet<CachedCollection<Ticket>>(key);
+  if (!cached) return;
+
+  const map = new Map<string, Ticket>();
+  cached.items.forEach((t) => map.set(t.id, t));
+  liveList.forEach((t) => {
+    if (t.branch === branch) map.set(t.id, t);
+  });
+
+  await cacheSet<CachedCollection<Ticket>>(key, {
+    ...cached,
+    items: sortTicketsDesc(Array.from(map.values())),
   });
 };
 
-export const subscribeToServices = (
-  onUpdate: (services: ServiceDefinition[]) => void,
+// --- OPTIMIZED SCOPED SUBSCRIPTIONS & CACHED FETCHERS ---
+
+/**
+ * Real-time subscription scoped ONLY to currently active/open tickets
+ * (+ optionally last 36h of status-changed tickets for today's Done/Cancelled KPIs).
+ * Uses ONLY single-field Firestore queries -> ZERO composite indexes required.
+ */
+export const subscribeToLiveTickets = (
+  branch: Branch,
+  includeRecentCompleted: boolean,
+  onUpdate: (tickets: Ticket[]) => void,
 ) => {
   if (!db) return () => {};
-  const q = query(collection(db, "services"));
-  return onSnapshot(q, (snapshot) => {
-    const data = snapshot.docs.map(
-      (doc) => ({ id: doc.id, ...doc.data() }) as ServiceDefinition,
+
+  const activeMap = new Map<string, Ticket>();
+  const recentMap = new Map<string, Ticket>();
+
+  const emitMerged = () => {
+    const merged = new Map<string, Ticket>();
+    recentMap.forEach((t, id) => merged.set(id, t));
+    activeMap.forEach((t, id) => merged.set(id, t));
+    const list = sortTicketsDesc(Array.from(merged.values()));
+    onUpdate(list);
+    mergeLiveTicketsIntoBranchCache(branch, list);
+  };
+
+  // Query 1: Only open operational statuses (typically 15-60 docs total instead of thousands)
+  const openStatuses: TicketStatus[] = includeRecentCompleted
+    ? ["waiting", "active", "pending", "ready", "taken"]
+    : ["waiting", "active", "pending", "ready"];
+
+  const qOpen = query(
+    collection(db, "tickets"),
+    where("status", "in", openStatuses),
+  );
+
+  const unsubOpen = onSnapshot(
+    qOpen,
+    (snapshot) => {
+      activeMap.clear();
+      snapshot.docs.forEach((d) => {
+        const ticket = mapTicketDoc(d);
+        if (ticket.branch === branch) {
+          activeMap.set(ticket.id, ticket);
+        }
+      });
+      emitMerged();
+    },
+    (error) => console.error("Live open tickets subscription error:", error),
+  );
+
+  let unsubRecent = () => {};
+  if (includeRecentCompleted) {
+    // Query 2: Last 36 hours of status changes (catches all Done & Cancelled today for Dashboard KPIs/Debrief)
+    const cutoffIso = new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString();
+    const qRecent = query(
+      collection(db, "tickets"),
+      where("lastStatusChange", ">=", cutoffIso),
     );
-    if (data.length === 0) seedFirestoreDefaults();
-    else onUpdate(data);
-  });
+    unsubRecent = onSnapshot(
+      qRecent,
+      (snapshot) => {
+        recentMap.clear();
+        snapshot.docs.forEach((d) => {
+          const ticket = mapTicketDoc(d);
+          if (ticket.branch === branch) {
+            recentMap.set(ticket.id, ticket);
+          }
+        });
+        emitMerged();
+      },
+      (error) => console.error("Live recent tickets subscription error:", error),
+    );
+  }
+
+  return () => {
+    unsubOpen();
+    unsubRecent();
+  };
 };
 
-export const subscribeToCustomers = (
-  onUpdate: (customers: Customer[]) => void,
-) => {
-  if (!db) return () => {};
-  const q = query(collection(db, "customers"));
-  return onSnapshot(q, (snapshot) => {
-    const customers = snapshot.docs.map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        name: data.name || "",
-        phone: data.phone || "",
-        bikes: Array.isArray(data.bikes) ? data.bikes : [],
-      } as Customer;
+/**
+ * Reads cached historical tickets for a branch from IndexedDB (0 Firestore reads).
+ */
+export const readCachedBranchTickets = async (
+  branch: Branch,
+): Promise<Ticket[] | null> => {
+  const cached = await cacheGet<CachedCollection<Ticket>>(
+    CACHE_KEYS.ticketsBranch(branch),
+  );
+  return cached ? cached.items : null;
+};
+
+/**
+ * Syncs historical tickets for a single branch using IndexedDB cache + incremental delta queries.
+ * - First load (or forceFull / >7 days old): 1 branch-scoped getDocs query (`where("branch", "==", branch)`).
+ * - Subsequent loads: 2 tiny single-field delta queries (`updatedAt >= since` & `lastStatusChange >= since`).
+ * ZERO composite indexes required.
+ */
+export const syncBranchTickets = async (
+  branch: Branch,
+  options?: { forceFull?: boolean },
+): Promise<Ticket[]> => {
+  if (!db) return [];
+
+  const key = CACHE_KEYS.ticketsBranch(branch);
+  const cached = await cacheGet<CachedCollection<Ticket>>(key);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const needsFull =
+    Boolean(options?.forceFull) ||
+    !cached ||
+    !cached.fullSyncedAt ||
+    nowMs - new Date(cached.fullSyncedAt).getTime() > TICKETS_FULL_TTL_MS;
+
+  if (needsFull) {
+    const q = query(collection(db, "tickets"), where("branch", "==", branch));
+    const snap = await getDocs(q);
+    const items = sortTicketsDesc(snap.docs.map(mapTicketDoc));
+    await cacheSet<CachedCollection<Ticket>>(key, {
+      items,
+      lastSyncedAt: nowIso,
+      fullSyncedAt: nowIso,
     });
-    customers.sort((a, b) => a.name.localeCompare(b.name));
-    onUpdate(customers);
+    return items;
+  }
+
+  // Incremental delta sync since lastSyncedAt (minus 2-minute safety overlap)
+  const sinceMs = Math.max(
+    0,
+    new Date(cached.lastSyncedAt).getTime() - DELTA_OVERLAP_MS,
+  );
+  const sinceIso = new Date(sinceMs).toISOString();
+
+  const [updatedSnap, statusSnap] = await Promise.all([
+    getDocs(
+      query(collection(db, "tickets"), where("updatedAt", ">=", sinceIso)),
+    ),
+    getDocs(
+      query(
+        collection(db, "tickets"),
+        where("lastStatusChange", ">=", sinceIso),
+      ),
+    ),
+  ]);
+
+  const map = new Map<string, Ticket>();
+  cached.items.forEach((t) => map.set(t.id, t));
+
+  const mergeSnap = (snap: any) => {
+    snap.docs.forEach((d: any) => {
+      const ticket = mapTicketDoc(d);
+      if (ticket.branch === branch) {
+        map.set(ticket.id, ticket);
+      }
+    });
+  };
+  mergeSnap(updatedSnap);
+  mergeSnap(statusSnap);
+
+  const items = sortTicketsDesc(Array.from(map.values()));
+  await cacheSet<CachedCollection<Ticket>>(key, {
+    items,
+    lastSyncedAt: nowIso,
+    fullSyncedAt: cached.fullSyncedAt,
   });
+  return items;
+};
+
+/**
+ * Fetches mechanics using IndexedDB cache (6h TTL) instead of a permanent onSnapshot listener.
+ */
+export const fetchMechanicsCached = async (
+  forceRefresh: boolean = false,
+): Promise<MechanicDefinition[]> => {
+  if (!db) return [];
+  const cached = await cacheGet<CachedCollection<MechanicDefinition>>(
+    CACHE_KEYS.mechanics,
+  );
+  const nowMs = Date.now();
+  if (
+    !forceRefresh &&
+    cached &&
+    cached.items.length > 0 &&
+    nowMs - new Date(cached.lastSyncedAt).getTime() < MASTER_TTL_MS
+  ) {
+    return cached.items;
+  }
+
+  const snap = await getDocs(collection(db, "mechanics"));
+  let items = snap.docs.map(
+    (d) => ({ id: d.id, ...d.data() }) as MechanicDefinition,
+  );
+  if (items.length === 0) {
+    await seedFirestoreDefaults();
+    const seededSnap = await getDocs(collection(db, "mechanics"));
+    items = seededSnap.docs.map(
+      (d) => ({ id: d.id, ...d.data() }) as MechanicDefinition,
+    );
+  }
+  const nowIso = new Date().toISOString();
+  await cacheSet<CachedCollection<MechanicDefinition>>(CACHE_KEYS.mechanics, {
+    items,
+    lastSyncedAt: nowIso,
+    fullSyncedAt: nowIso,
+  });
+  return items;
+};
+
+/**
+ * Fetches services using IndexedDB cache (6h TTL) instead of a permanent onSnapshot listener.
+ */
+export const fetchServicesCached = async (
+  forceRefresh: boolean = false,
+): Promise<ServiceDefinition[]> => {
+  if (!db) return [];
+  const cached = await cacheGet<CachedCollection<ServiceDefinition>>(
+    CACHE_KEYS.services,
+  );
+  const nowMs = Date.now();
+  if (
+    !forceRefresh &&
+    cached &&
+    cached.items.length > 0 &&
+    nowMs - new Date(cached.lastSyncedAt).getTime() < MASTER_TTL_MS
+  ) {
+    return cached.items;
+  }
+
+  const snap = await getDocs(collection(db, "services"));
+  let items = snap.docs.map(
+    (d) => ({ id: d.id, ...d.data() }) as ServiceDefinition,
+  );
+  if (items.length === 0) {
+    await seedFirestoreDefaults();
+    const seededSnap = await getDocs(collection(db, "services"));
+    items = seededSnap.docs.map(
+      (d) => ({ id: d.id, ...d.data() }) as ServiceDefinition,
+    );
+  }
+  const nowIso = new Date().toISOString();
+  await cacheSet<CachedCollection<ServiceDefinition>>(CACHE_KEYS.services, {
+    items,
+    lastSyncedAt: nowIso,
+    fullSyncedAt: nowIso,
+  });
+  return items;
+};
+
+const mapCustomerDoc = (docSnap: any): Customer => {
+  const data = docSnap.data();
+  return {
+    id: docSnap.id,
+    name: data.name || "",
+    phone: data.phone || "",
+    bikes: Array.isArray(data.bikes) ? data.bikes : [],
+  } as Customer;
+};
+
+const upsertCustomerInLocalCache = async (customer: Customer) => {
+  const cached = await cacheGet<CachedCollection<Customer>>(
+    CACHE_KEYS.customers,
+  );
+  if (!cached) return;
+  const map = new Map<string, Customer>();
+  cached.items.forEach((c) => map.set(c.id, c));
+  const existing = map.get(customer.id);
+  if (existing) {
+    const mergedBikes = Array.from(
+      new Set([...(existing.bikes || []), ...(customer.bikes || [])]),
+    );
+    map.set(customer.id, {
+      ...existing,
+      name: customer.name || existing.name,
+      phone: customer.phone || existing.phone,
+      bikes: mergedBikes,
+    });
+  } else {
+    map.set(customer.id, customer);
+  }
+  const items = Array.from(map.values()).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  await cacheSet<CachedCollection<Customer>>(CACHE_KEYS.customers, {
+    ...cached,
+    items,
+  });
+};
+
+const removeCustomerFromLocalCache = async (customerId: string) => {
+  const cached = await cacheGet<CachedCollection<Customer>>(
+    CACHE_KEYS.customers,
+  );
+  if (!cached) return;
+  await cacheSet<CachedCollection<Customer>>(CACHE_KEYS.customers, {
+    ...cached,
+    items: cached.items.filter((c) => c.id !== customerId),
+  });
+};
+
+export const readCachedCustomers = async (): Promise<Customer[] | null> => {
+  const cached = await cacheGet<CachedCollection<Customer>>(
+    CACHE_KEYS.customers,
+  );
+  return cached ? cached.items : null;
+};
+
+/**
+ * Loads customers on demand with IndexedDB cache + incremental delta sync (`updatedAt >= since`).
+ * Replaces the expensive global onSnapshot over the entire customers collection.
+ */
+export const syncCustomersCached = async (
+  forceFull: boolean = false,
+): Promise<Customer[]> => {
+  if (!db) return [];
+
+  const cached = await cacheGet<CachedCollection<Customer>>(
+    CACHE_KEYS.customers,
+  );
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const needsFull =
+    forceFull ||
+    !cached ||
+    !cached.fullSyncedAt ||
+    nowMs - new Date(cached.fullSyncedAt).getTime() > CUSTOMERS_FULL_TTL_MS;
+
+  if (needsFull) {
+    const snap = await getDocs(collection(db, "customers"));
+    const items = snap.docs
+      .map(mapCustomerDoc)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    await cacheSet<CachedCollection<Customer>>(CACHE_KEYS.customers, {
+      items,
+      lastSyncedAt: nowIso,
+      fullSyncedAt: nowIso,
+    });
+    return items;
+  }
+
+  // Incremental delta sync for newly created/updated customers
+  const sinceMs = Math.max(
+    0,
+    new Date(cached.lastSyncedAt).getTime() - DELTA_OVERLAP_MS,
+  );
+  const sinceIso = new Date(sinceMs).toISOString();
+  const deltaSnap = await getDocs(
+    query(collection(db, "customers"), where("updatedAt", ">=", sinceIso)),
+  );
+
+  const map = new Map<string, Customer>();
+  cached.items.forEach((c) => map.set(c.id, c));
+  deltaSnap.docs.forEach((d) => {
+    const c = mapCustomerDoc(d);
+    map.set(c.id, c);
+  });
+
+  const items = Array.from(map.values()).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  await cacheSet<CachedCollection<Customer>>(CACHE_KEYS.customers, {
+    items,
+    lastSyncedAt: nowIso,
+    fullSyncedAt: cached.fullSyncedAt,
+  });
+  return items;
 };
 
 export const subscribeToStorage = (
@@ -393,14 +817,16 @@ export const addTicketToCloud = async (
   flags?: flag_type[],
   serviceSkuCodes?: string[],
   dealposOrderNumber?: string,
-) => {
-  if (!db) return;
+): Promise<Customer | null> => {
+  if (!db) return null;
   const randomSuffix = Math.random().toString(36).substring(2, 7).toUpperCase();
   const uniqueDocId = `T-${Date.now()}-${randomSuffix}`;
   const timestamp = new Date().toISOString();
   const cleanName = customerName.trim();
   const cleanPhone = phone.trim();
   const cleanUnit = unitSepeda.trim();
+
+  let createdCustomerPayload: Customer | null = null;
 
   try {
     await runTransaction(db, async (transaction) => {
@@ -422,10 +848,6 @@ export const addTicketToCloud = async (
       // === 2. EXECUTE ALL READS FIRST ===
       const configDoc = await transaction.get(configRef);
 
-      // We must try to read customer doc even if we think it's new (to be safe or if logic changes),
-      // but for transaction efficiency: if we generated a new ID locally (custRef.id),
-      // the doc definitely doesn't exist yet in cloud unless ID collision (negligible).
-      // However, to satisfy "All reads before writes", we read it if we have an ID passed in.
       let custDoc = null;
       if (customerId) {
         custDoc = await transaction.get(custRef);
@@ -447,7 +869,17 @@ export const addTicketToCloud = async (
         const existingBikes = custDoc.data().bikes || [];
         // Only update if bike not present
         if (!existingBikes.includes(cleanUnit)) {
-          transaction.update(custRef, { bikes: [...existingBikes, cleanUnit] });
+          const updatedBikes = [...existingBikes, cleanUnit];
+          transaction.update(custRef, {
+            bikes: updatedBikes,
+            updatedAt: timestamp,
+          });
+          createdCustomerPayload = {
+            id: finalCustomerId!,
+            name: custDoc.data().name || cleanName,
+            phone: custDoc.data().phone || cleanPhone,
+            bikes: updatedBikes,
+          };
         }
       } else {
         // New Customer
@@ -456,7 +888,14 @@ export const addTicketToCloud = async (
           name: cleanName,
           phone: cleanPhone,
           bikes: [cleanUnit],
+          updatedAt: timestamp,
         });
+        createdCustomerPayload = {
+          id: finalCustomerId!,
+          name: cleanName,
+          phone: cleanPhone,
+          bikes: [cleanUnit],
+        };
       }
 
       let finalOrderNumber = dealposOrderNumber || "";
@@ -481,6 +920,7 @@ export const addTicketToCloud = async (
         notes: notes || null,
         ticketNumber: nextNum.toString(),
         lastStatusChange: timestamp,
+        updatedAt: timestamp,
         activeTimer: "00:00:00:00",
         pauseTimer: "00:00:00:00",
         timestamps: {
@@ -497,9 +937,15 @@ export const addTicketToCloud = async (
         flag_types: flags || null,
       });
     });
+
+    if (createdCustomerPayload) {
+      await upsertCustomerInLocalCache(createdCustomerPayload);
+    }
+    return createdCustomerPayload;
   } catch (e) {
     console.error("Transaction failed: ", e);
     alert("Gagal membuat tiket. Cek koneksi.");
+    return null;
   }
 };
 
@@ -684,7 +1130,9 @@ export const updateTicketStatusInCloud = async (
   }
   if (finalNotes !== undefined) updates.notes = finalNotes;
 
+  updates.updatedAt = nowIso;
   await updateDoc(doc(db, "tickets", id), updates);
+  emitLocalTicketMutation(id, updates);
 };
 
 export const updateTicketServicesInCloud = async (
@@ -693,9 +1141,10 @@ export const updateTicketServicesInCloud = async (
   notes?: string,
 ) => {
   if (!db) return;
-  const updates: any = { serviceTypes };
+  const updates: any = { serviceTypes, updatedAt: new Date().toISOString() };
   if (notes !== undefined) updates.notes = notes;
   await updateDoc(doc(db, "tickets", id), updates);
+  emitLocalTicketMutation(id, updates);
 };
 
 export const connectTicketToDealposOrderIdInCloud = async (
@@ -709,7 +1158,7 @@ export const connectTicketToDealposOrderIdInCloud = async (
 ) => {
   if (!db) return;
   const docRef = doc(db, "tickets", id);
-  const updates: any = { dealposOrderId };
+  const updates: any = { dealposOrderId, updatedAt: new Date().toISOString() };
   if (customerName) updates.customerName = customerName;
   if (phone) updates.phone = phone;
   if (serviceSkuCodes) updates.serviceSkuCodes = serviceSkuCodes;
@@ -747,16 +1196,21 @@ export const connectTicketToDealposOrderIdInCloud = async (
   }
 
   await updateDoc(docRef, updates);
+  emitLocalTicketMutation(id, updates);
 };
 
 export const debugFastForwardTaken = async (id: string) => {
   if (!db) return;
   const threeDaysAgo = new Date();
   threeDaysAgo.setDate(threeDaysAgo.getDate() - 3);
-  await updateDoc(doc(db, "tickets", id), {
+  const nowIso = new Date().toISOString();
+  const patch = {
     status: "taken",
     "timestamps.taken": threeDaysAgo.toISOString(),
-  });
+    updatedAt: nowIso,
+  };
+  await updateDoc(doc(db, "tickets", id), patch);
+  emitLocalTicketMutation(id, patch);
 };
 
 export const updateCustomerInCloud = async (
@@ -766,12 +1220,19 @@ export const updateCustomerInCloud = async (
   bikes: string[],
 ) => {
   if (!db) return;
-  await updateDoc(doc(db, "customers", id), { name, phone, bikes });
+  await updateDoc(doc(db, "customers", id), {
+    name,
+    phone,
+    bikes,
+    updatedAt: new Date().toISOString(),
+  });
+  await upsertCustomerInLocalCache({ id, name, phone, bikes });
 };
 
 export const removeCustomerFromCloud = async (id: string) => {
   if (!db) return;
   await deleteDoc(doc(db, "customers", id));
+  await removeCustomerFromLocalCache(id);
 };
 
 export const deleteStorageRequest = async (id: string) => {
@@ -904,43 +1365,37 @@ export const updateStorageSlot = async (
 ) => {
   if (!db) return;
   const timestamp = new Date().toISOString();
+  const slotRef = doc(db, "storageSlots", slotId);
+
+  // Single read instead of up to 3 separate getDoc calls
+  const slotSnap = await getDoc(slotRef);
+  if (!slotSnap.exists()) return;
+  const data = slotSnap.data() as StorageSlot;
 
   let uploadedPhotoUrl: string | undefined = undefined;
   if (logPhoto) {
-    // Fetch slot to get name and bike for naming the subfolder
-    const slotSnap = await getDoc(doc(db, "storageSlots", slotId));
-    let custName = "Unknown";
-    let bikeModel = "Unknown";
-    if (slotSnap.exists()) {
-      const data = slotSnap.data();
-      custName = data.customerName || "Unknown";
-      bikeModel = data.bikeModel || "Unknown";
-    }
+    const custName = data.customerName || "Unknown";
+    const bikeModel = data.bikeModel || "Unknown";
     const urls = await uploadFilesToStorage(slotId, [logPhoto], custName, bikeModel);
     if (urls.length > 0) uploadedPhotoUrl = urls[0];
   }
 
   if (logAction === "checkout") {
-    // Re-fetch here specifically to have current state if we didn't fetch above
-    const slotSnapForCheckout = await getDoc(doc(db, "storageSlots", slotId));
-    if (slotSnapForCheckout.exists()) {
-      const data = slotSnapForCheckout.data() as StorageSlot;
-      const sessionPhotos: string[] = [];
-      if (data.photos) sessionPhotos.push(...data.photos);
-      
-      const history = data.history || [];
-      history.forEach((h: any) => {
-         if (h.storageTicketId === data.storageTicketId && h.photos) {
-             sessionPhotos.push(...h.photos);
-         }
-      });
-      if (uploadedPhotoUrl) {
-          sessionPhotos.push(uploadedPhotoUrl);
-      }
+    const sessionPhotos: string[] = [];
+    if (data.photos) sessionPhotos.push(...data.photos);
 
-      if (sessionPhotos.length > 0) {
-        await archiveStoragePhotos(slotId, data.storageTicketId, sessionPhotos);
+    const existingHistory = data.history || [];
+    existingHistory.forEach((h: any) => {
+      if (h.storageTicketId === data.storageTicketId && h.photos) {
+        sessionPhotos.push(...h.photos);
       }
+    });
+    if (uploadedPhotoUrl) {
+      sessionPhotos.push(uploadedPhotoUrl);
+    }
+
+    if (sessionPhotos.length > 0) {
+      await archiveStoragePhotos(slotId, data.storageTicketId, sessionPhotos);
     }
   }
 
@@ -948,44 +1403,39 @@ export const updateStorageSlot = async (
     updates.lastActivity = timestamp;
   }
 
-  const slotRef = doc(db, "storageSlots", slotId);
-  const slotSnap = await getDoc(slotRef);
-  if (slotSnap.exists()) {
-    const data = slotSnap.data();
-    let history = data.history || [];
+  let history = data.history || [];
 
-    const customerSnapshot =
-      data.status === "occupied" || data.status === "on_ride"
-        ? {
-            name: data.customerName || "Unknown",
-            bike: data.bikeModel || "Unknown",
-          }
-        : null;
+  const customerSnapshot =
+    data.status === "occupied" || data.status === "on_ride"
+      ? {
+          name: data.customerName || "Unknown",
+          bike: data.bikeModel || "Unknown",
+        }
+      : null;
 
-    if (logAction) {
-      const log = sanitizePayload({
-        id: Date.now().toString(),
-        action: logAction,
-        timestamp,
-        notes: updates.notes,
-        photos: uploadedPhotoUrl ? [uploadedPhotoUrl] : [],
-        storageTicketId: data.storageTicketId,
-        customerSnapshot: customerSnapshot,
-      });
-      history = [...history, log];
-    }
-
-    const firestoreUpdates: any = { history };
-    Object.entries(updates).forEach(([key, value]) => {
-      if (value === undefined) {
-        firestoreUpdates[key] = deleteField();
-      } else {
-        firestoreUpdates[key] = value;
-      }
+  if (logAction) {
+    const log = sanitizePayload({
+      id: Date.now().toString(),
+      action: logAction,
+      timestamp,
+      notes: updates.notes,
+      photos: uploadedPhotoUrl ? [uploadedPhotoUrl] : [],
+      storageTicketId: data.storageTicketId,
+      customerSnapshot: customerSnapshot,
     });
-
-    await updateDoc(slotRef, firestoreUpdates);
+    history = [...history, log];
   }
+
+  const firestoreUpdates: any = { history };
+  Object.entries(updates).forEach(([key, value]) => {
+    if (value === undefined) {
+      firestoreUpdates[key] = deleteField();
+    } else {
+      firestoreUpdates[key] = value;
+    }
+  });
+
+  await updateDoc(slotRef, firestoreUpdates);
 };
 
 export const approveStorageRequest = async (
@@ -1066,6 +1516,7 @@ export const approveStorageRequest = async (
         transaction.update(custRef, {
           bikes: [...existingBikes, data.bikeModel],
           name: data.name,
+          updatedAt: timestamp,
         });
       }
     } else {
@@ -1074,6 +1525,7 @@ export const approveStorageRequest = async (
         name: data.name,
         phone: data.phone,
         bikes: [data.bikeModel],
+        updatedAt: timestamp,
       });
     }
 
@@ -1165,7 +1617,10 @@ export const checkInStorage = async (
     if (custDoc && custDoc.exists()) {
       const bikes = custDoc.data().bikes || [];
       if (!bikes.includes(bikeModel)) {
-        transaction.update(custRef, { bikes: [...bikes, bikeModel] });
+        transaction.update(custRef, {
+          bikes: [...bikes, bikeModel],
+          updatedAt: timestamp,
+        });
       }
     } else {
       transaction.set(custRef, {
@@ -1173,6 +1628,7 @@ export const checkInStorage = async (
         name: customer.name,
         phone: customer.phone,
         bikes: [bikeModel],
+        updatedAt: timestamp,
       });
     }
 
@@ -1217,10 +1673,12 @@ export const formatTime = (dateString: string | null | undefined) => {
 };
 
 export const addMechanicToCloud = async (name: string, branches: Branch[]) => {
-  if (!db) return;
+  if (!db) return null;
   const id = name.toLowerCase().replace(/\s+/g, "_");
   const mech: MechanicDefinition = { id, name, branches };
   await setDoc(doc(db, "mechanics", id), mech);
+  await cacheDelete(CACHE_KEYS.mechanics);
+  return mech;
 };
 
 export const updateMechanicInCloud = async (
@@ -1230,18 +1688,22 @@ export const updateMechanicInCloud = async (
 ) => {
   if (!db) return;
   await updateDoc(doc(db, "mechanics", id), { name, branches });
+  await cacheDelete(CACHE_KEYS.mechanics);
 };
 
 export const removeMechanicFromCloud = async (id: string) => {
   if (!db) return;
   await deleteDoc(doc(db, "mechanics", id));
+  await cacheDelete(CACHE_KEYS.mechanics);
 };
 
 export const addServiceToCloud = async (name: string, branches: Branch[]) => {
-  if (!db) return;
+  if (!db) return null;
   const id = "SVC-" + Date.now();
   const svc: ServiceDefinition = { id, name, branches };
   await setDoc(doc(db, "services", id), svc);
+  await cacheDelete(CACHE_KEYS.services);
+  return svc;
 };
 
 export const updateServiceInCloud = async (
@@ -1251,11 +1713,13 @@ export const updateServiceInCloud = async (
 ) => {
   if (!db) return;
   await updateDoc(doc(db, "services", id), { name, branches });
+  await cacheDelete(CACHE_KEYS.services);
 };
 
 export const removeServiceFromCloud = async (id: string) => {
   if (!db) return;
   await deleteDoc(doc(db, "services", id));
+  await cacheDelete(CACHE_KEYS.services);
 };
 
 export const wipeDatabase = async () => {
@@ -1281,6 +1745,13 @@ export const wipeServiceData = async (branch?: string | null) => {
     const batch = writeBatch(db);
     snap.docs.forEach((d) => batch.delete(d.ref));
     await batch.commit();
+  }
+  if (branch === "mk" || branch === "pik") {
+    await cacheDelete(CACHE_KEYS.ticketsBranch(branch));
+  } else {
+    await cacheDelete(CACHE_KEYS.ticketsBranch("mk"));
+    await cacheDelete(CACHE_KEYS.ticketsBranch("pik"));
+    await cacheDelete(CACHE_KEYS.customers);
   }
 };
 
@@ -1328,25 +1799,81 @@ export const createStorageRequest = async (
   await setDoc(doc(db, "storageRequests", req.id), req);
 };
 
-export const subscribeToIgnoredDealpos = (onUpdate: (orderIds: string[]) => void) => {
-  if (!db) return () => {};
-  const q = query(collection(db, "ignoredDealpos"));
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const ids = snapshot.docs.map((doc) => doc.id);
-      onUpdate(ids);
-    },
-    (error) => console.error("Ignored Dealpos subscription error:", error),
+export const readCachedIgnoredDealpos = async (): Promise<string[] | null> => {
+  const cached = await cacheGet<CachedCollection<string>>(
+    CACHE_KEYS.ignoredDealpos,
   );
+  return cached ? cached.items : null;
+};
+
+/**
+ * Loads ignored DealPOS order IDs using IndexedDB cache + incremental delta sync via `timestamp`.
+ */
+export const syncIgnoredDealposCached = async (
+  forceFull: boolean = false,
+): Promise<string[]> => {
+  if (!db) return [];
+
+  const cached = await cacheGet<CachedCollection<string>>(
+    CACHE_KEYS.ignoredDealpos,
+  );
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const needsFull =
+    forceFull ||
+    !cached ||
+    !cached.fullSyncedAt ||
+    nowMs - new Date(cached.fullSyncedAt).getTime() > TICKETS_FULL_TTL_MS;
+
+  if (needsFull) {
+    const snap = await getDocs(collection(db, "ignoredDealpos"));
+    const items = snap.docs.map((d) => d.id);
+    await cacheSet<CachedCollection<string>>(CACHE_KEYS.ignoredDealpos, {
+      items,
+      lastSyncedAt: nowIso,
+      fullSyncedAt: nowIso,
+    });
+    return items;
+  }
+
+  const sinceMs = Math.max(
+    0,
+    new Date(cached.lastSyncedAt).getTime() - DELTA_OVERLAP_MS,
+  );
+  const sinceIso = new Date(sinceMs).toISOString();
+  const deltaSnap = await getDocs(
+    query(collection(db, "ignoredDealpos"), where("timestamp", ">=", sinceIso)),
+  );
+  const idSet = new Set<string>(cached.items);
+  deltaSnap.docs.forEach((d) => idSet.add(d.id));
+  const items = Array.from(idSet);
+
+  await cacheSet<CachedCollection<string>>(CACHE_KEYS.ignoredDealpos, {
+    items,
+    lastSyncedAt: nowIso,
+    fullSyncedAt: cached.fullSyncedAt,
+  });
+  return items;
 };
 
 export const ignoreDealposOrderIdInCloud = async (orderId: string) => {
   if (!db) return;
+  const nowIso = new Date().toISOString();
   await setDoc(doc(db, "ignoredDealpos", orderId), {
     ignored: true,
-    timestamp: new Date().toISOString(),
+    timestamp: nowIso,
   });
+  const cached = await cacheGet<CachedCollection<string>>(
+    CACHE_KEYS.ignoredDealpos,
+  );
+  if (cached && !cached.items.includes(orderId)) {
+    await cacheSet<CachedCollection<string>>(CACHE_KEYS.ignoredDealpos, {
+      ...cached,
+      items: [...cached.items, orderId],
+      lastSyncedAt: nowIso,
+    });
+  }
 };
 
 export const toggleBengkelOpenInCloud = async (branch: Branch, isOpen: boolean) => {
@@ -1394,7 +1921,9 @@ export const updateOperationalConfigInCloud = async (
 export const updateTicketInCloud = async (id: string, updates: any) => {
   if (!db) return;
   const ticketRef = doc(db, "tickets", id);
-  await updateDoc(ticketRef, updates);
+  const payload = { ...updates, updatedAt: new Date().toISOString() };
+  await updateDoc(ticketRef, payload);
+  emitLocalTicketMutation(id, payload);
 };
 
 export const reconcileTicketInCloud = async (
@@ -1404,12 +1933,21 @@ export const reconcileTicketInCloud = async (
   reviewerName?: string
 ) => {
   if (!db) return;
+  const nowIso = new Date().toISOString();
   const ticketRef = doc(db, "tickets", ticketId);
   await updateDoc(ticketRef, {
     isWrittenOff,
     writeOffReason: isWrittenOff ? (reason || "") : deleteField(),
-    writtenOffAt: isWrittenOff ? new Date().toISOString() : deleteField(),
+    writtenOffAt: isWrittenOff ? nowIso : deleteField(),
     writtenOffBy: isWrittenOff ? (reviewerName || "Supervisor") : deleteField(),
+    updatedAt: nowIso,
+  });
+  emitLocalTicketMutation(ticketId, {
+    isWrittenOff,
+    writeOffReason: isWrittenOff ? (reason || "") : "__DELETE_FIELD__",
+    writtenOffAt: isWrittenOff ? nowIso : "__DELETE_FIELD__",
+    writtenOffBy: isWrittenOff ? (reviewerName || "Supervisor") : "__DELETE_FIELD__",
+    updatedAt: nowIso,
   });
 };
 

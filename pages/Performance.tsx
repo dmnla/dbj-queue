@@ -26,7 +26,8 @@ import {
   ClipboardCheck,
   Users,
   FileCheck2,
-  ExternalLink
+  ExternalLink,
+  RefreshCw,
 } from "lucide-react";
 import MonthlyReconciliationTab from "../components/MonthlyReconciliationTab";
 
@@ -96,6 +97,8 @@ interface PerformanceProps {
   tickets: Ticket[];
   mechanics: MechanicDefinition[];
   currentBranch: Branch;
+  isSyncing?: boolean;
+  onRefreshData?: () => void;
 }
 
 interface Period {
@@ -109,7 +112,9 @@ interface Period {
 export const Performance: React.FC<PerformanceProps> = ({
   tickets,
   mechanics,
-  currentBranch
+  currentBranch,
+  isSyncing = false,
+  onRefreshData,
 }) => {
   const [filterType, setFilterType] = useState<"monthly" | "yearly">("monthly");
   const [selectedPeriodIndex, setSelectedPeriodIndex] = useState<number>(0);
@@ -899,6 +904,18 @@ export const Performance: React.FC<PerformanceProps> = ({
               <ChevronRight size={18} />
             </button>
           </div>
+
+          {onRefreshData && (
+            <button
+              onClick={onRefreshData}
+              disabled={isSyncing}
+              title="Sinkronkan ulang seluruh data cabang dari server"
+              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl border border-slate-200 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />
+              <span>{isSyncing ? "Sync..." : "Refresh"}</span>
+            </button>
+          )}
         </div>
       </div>
 

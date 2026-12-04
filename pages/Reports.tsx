@@ -23,6 +23,7 @@ import {
   AlertCircle,
   X,
   Image as ImageIcon,
+  RefreshCw,
 } from "lucide-react";
 import * as XLSX from "xlsx";
 
@@ -36,6 +37,8 @@ interface ReportsProps {
   debriefFrozenAt?: string | null;
   overtimeTicketIds?: string[];
   overtimeStoppedAt?: string | null;
+  isSyncing?: boolean;
+  onRefreshData?: () => void;
 }
 
 const Reports: React.FC<ReportsProps> = ({
@@ -48,6 +51,8 @@ const Reports: React.FC<ReportsProps> = ({
   debriefFrozenAt = null,
   overtimeTicketIds = [],
   overtimeStoppedAt = null,
+  isSyncing = false,
+  onRefreshData,
 }) => {
   const [activeTab, setActiveTab] = useState<"service" | "storage">("service");
 
@@ -423,6 +428,18 @@ const Reports: React.FC<ReportsProps> = ({
               className={`px-5 py-2.5 rounded-lg font-bold text-sm uppercase flex items-center gap-2 transition-all ${activeTab === "storage" ? "bg-purple-600 text-white" : "bg-white text-slate-500 hover:bg-slate-100"}`}
             >
               <Warehouse size={16} /> Storage
+            </button>
+          )}
+
+          {onRefreshData && (
+            <button
+              onClick={onRefreshData}
+              disabled={isSyncing}
+              title="Sinkronkan ulang seluruh data cabang dari server"
+              className="px-3.5 py-2.5 rounded-lg font-bold text-sm bg-white text-slate-600 hover:bg-slate-100 border border-slate-200 flex items-center gap-2 transition-all disabled:opacity-50"
+            >
+              <RefreshCw size={15} className={isSyncing ? "animate-spin" : ""} />
+              <span className="hidden sm:inline">{isSyncing ? "Memuat..." : "Refresh"}</span>
             </button>
           )}
         </div>

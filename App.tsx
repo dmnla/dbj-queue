@@ -4,7 +4,7 @@ import {
   Routes,
   Route,
   Navigate,
-  Link,
+  useLocation,
 } from "react-router-dom";
 import Layout from "./components/Layout";
 import { MechanicPauseWarningModal } from "./components/Modals";
@@ -27,10 +27,16 @@ import {
   flag_type,
 } from "./types";
 import {
-  subscribeToTickets,
-  subscribeToMechanics,
-  subscribeToServices,
-  subscribeToCustomers,
+  subscribeToLiveTickets,
+  readCachedBranchTickets,
+  syncBranchTickets,
+  subscribeLocalTicketMutations,
+  fetchMechanicsCached,
+  fetchServicesCached,
+  readCachedCustomers,
+  syncCustomersCached,
+  readCachedIgnoredDealpos,
+  syncIgnoredDealposCached,
   subscribeToStorage,
   initializeStorageSlots,
   addTicketToCloud,
@@ -45,17 +51,15 @@ import {
   removeServiceFromCloud,
   updateCustomerInCloud,
   removeCustomerFromCloud,
-  subscribeToIgnoredDealpos,
   ignoreDealposOrderIdInCloud,
   subscribeToOperationalStatus,
-  toggleBengkelOpenInCloud,
   toggleOvertimeInCloud,
   updateOperationalConfigInCloud,
   updateTicketInCloud,
 } from "./services/ticketService";
 import { MapPin } from "lucide-react";
 
-// Branch Selection Component
+// Branch Selection Component (mounts with ZERO Firestore subscriptions)
 const BranchSelection = ({ onSelect }: { onSelect: (b: Branch) => void }) => (
   <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4">
     <div className="max-w-4xl w-full grid grid-cols-1 md:grid-cols-2 gap-8">
@@ -101,24 +105,43 @@ const BranchSelection = ({ onSelect }: { onSelect: (b: Branch) => void }) => (
   </div>
 );
 
-function App() {
-  const [currentBranch, setCurrentBranch] = useState<Branch | null>(() => {
-    try {
-      return localStorage.getItem(
-        "daily_bike_selected_branch",
-      ) as Branch | null;
-    } catch (e) {
-      console.warn("LocalStorage access failed (Security restricted?)", e);
-      return null;
-    }
-  });
+interface BranchWorkspaceProps {
+  currentBranch: Branch;
+  onSwitchBranch: () => void;
+}
 
-  const [tickets, setTickets] = useState<Ticket[]>([]);
+const BranchWorkspace: React.FC<BranchWorkspaceProps> = ({
+  currentBranch,
+  onSwitchBranch,
+}) => {
+  const location = useLocation();
+  const pathname = location.pathname;
+
+  const isDashboardRoute = pathname === "/" || pathname === "";
+  const isMechanicRoute = pathname === "/mechanic";
+  const isDisplayRoute = pathname === "/display";
+  const isStorageRoute = pathname === "/storage";
+  const isReportsRoute = pathname === "/reports";
+  const isPerformanceRoute = pathname === "/performance";
+  const isSettingsRoute = pathname === "/settings";
+
+  // Minimal live mode for TV Display & Mechanic Mode (only waiting/active/pending/ready)
+  const isMinimalLiveRoute = isDisplayRoute || isMechanicRoute;
+
+  const [liveTickets, setLiveTickets] = useState<Ticket[]>([]);
+  const [historyTickets, setHistoryTickets] = useState<Ticket[]>([]);
+  const [isSyncingHistory, setIsSyncingHistory] = useState(false);
+  const hasSyncedHistoryRef = useRef(false);
+
   const [mechanics, setMechanics] = useState<MechanicDefinition[]>([]);
   const [services, setServices] = useState<ServiceDefinition[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const hasSyncedCustomersRef = useRef(false);
+
   const [storageSlots, setStorageSlots] = useState<StorageSlot[]>([]);
   const [ignoredDealposIds, setIgnoredDealposIds] = useState<string[]>([]);
+  const hasSyncedIgnoredRef = useRef(false);
+
   const [dealposOrders, setDealposOrders] = useState<any[]>([]);
   const backfilledTicketIdsRef = useRef<Set<string>>(new Set());
 
@@ -129,103 +152,280 @@ function App() {
   const [overtimeTicketIds, setOvertimeTicketIds] = useState<string[]>([]);
   const [overtimeStoppedAt, setOvertimeStoppedAt] = useState<string | null>(null);
 
-  // Real-time subscriptions to Firestore
+  // 1. Live Operational Tickets Subscription (ONLY active/open tickets + optional 36h recent)
   useEffect(() => {
-    // Reset all operational state when branch changes to avoid UI flicker/leaks between branches
-    setIsBengkelOpen(true);
-    setIsOvertimeActive(false);
-    setIsDebriefInProgress(false);
-    setDebriefFrozenAt(null);
-    setOvertimeTicketIds([]);
-    setOvertimeStoppedAt(null);
+    const includeRecentCompleted = !isMinimalLiveRoute;
+    const unsubscribeLive = subscribeToLiveTickets(
+      currentBranch,
+      includeRecentCompleted,
+      (updated) => {
+        setLiveTickets(updated);
+      },
+    );
+    return () => unsubscribeLive();
+  }, [currentBranch, isMinimalLiveRoute]);
 
-    const unsubscribeTickets = subscribeToTickets((updatedTickets) => {
-      setTickets(updatedTickets);
-    });
-    const unsubscribeMechanics = subscribeToMechanics((updatedMechanics) => {
-      setMechanics(updatedMechanics);
-    });
-    const unsubscribeServices = subscribeToServices((updatedServices) => {
-      setServices(updatedServices);
-    });
-    const unsubscribeCustomers = subscribeToCustomers((updatedCustomers) => {
-      setCustomers(updatedCustomers);
-    });
+  // 2. Operational Config Subscription (1 single doc for the active branch; skipped on TV Display)
+  useEffect(() => {
+    if (isDisplayRoute) return;
 
-    // Only subscribe to storage if we are in PIK branch or just globally (simplified)
-    const unsubscribeStorage = subscribeToStorage((slots) => {
-      setStorageSlots(slots);
-      if (slots.length === 0) initializeStorageSlots();
-    });
+    const unsubscribeOps = subscribeToOperationalStatus(currentBranch, (data) => {
+      let debriefInProgress = !!data.isDebriefInProgress;
+      let debriefFrozen = data.debriefFrozenAt || null;
+      let bengkelOpen = data.isBengkelOpen;
 
-    const unsubscribeIgnoredDealpos = subscribeToIgnoredDealpos((updatedIds) => {
-      setIgnoredDealposIds(updatedIds);
-    });
+      // Auto-cleanup stale debrief from previous calendar days or > 12 hours old
+      if (debriefInProgress && debriefFrozen) {
+        const frozenDate = new Date(debriefFrozen);
+        const now = new Date();
+        const isPastDate =
+          frozenDate.toDateString() !== now.toDateString() && frozenDate < now;
+        const isStaleHours =
+          now.getTime() - frozenDate.getTime() > 12 * 60 * 60 * 1000;
 
-    let unsubscribeOps = () => {};
-    if (currentBranch) {
-      unsubscribeOps = subscribeToOperationalStatus(currentBranch, (data) => {
-        let debriefInProgress = !!data.isDebriefInProgress;
-        let debriefFrozen = data.debriefFrozenAt || null;
-        let bengkelOpen = data.isBengkelOpen;
-
-        // Auto-cleanup stale debrief from previous calendar days or > 12 hours old
-        if (debriefInProgress && debriefFrozen) {
-          const frozenDate = new Date(debriefFrozen);
-          const now = new Date();
-          const isPastDate = frozenDate.toDateString() !== now.toDateString() && frozenDate < now;
-          const isStaleHours = (now.getTime() - frozenDate.getTime()) > (12 * 60 * 60 * 1000);
-
-          if (isPastDate || isStaleHours) {
-            console.warn("Detected stale debrief session from previous day/time, auto-clearing debrief status in cloud.");
-            updateOperationalConfigInCloud(currentBranch, {
-              isBengkelOpen: false,
-              isDebriefInProgress: false,
-              debriefFrozenAt: null,
-            });
-            debriefInProgress = false;
-            debriefFrozen = null;
-            bengkelOpen = false;
-          }
+        if (isPastDate || isStaleHours) {
+          console.warn(
+            "Detected stale debrief session from previous day/time, auto-clearing debrief status in cloud.",
+          );
+          updateOperationalConfigInCloud(currentBranch, {
+            isBengkelOpen: false,
+            isDebriefInProgress: false,
+            debriefFrozenAt: null,
+          });
+          debriefInProgress = false;
+          debriefFrozen = null;
+          bengkelOpen = false;
         }
+      }
 
-        setIsBengkelOpen(bengkelOpen);
-        setIsOvertimeActive(data.isOvertimeActive);
-        setIsDebriefInProgress(debriefInProgress);
-        setDebriefFrozenAt(debriefFrozen);
-        setOvertimeTicketIds(data.overtimeTicketIds || []);
-        setOvertimeStoppedAt(data.overtimeStoppedAt || null);
+      setIsBengkelOpen(bengkelOpen);
+      setIsOvertimeActive(data.isOvertimeActive);
+      setIsDebriefInProgress(debriefInProgress);
+      setDebriefFrozenAt(debriefFrozen);
+      setOvertimeTicketIds(data.overtimeTicketIds || []);
+      setOvertimeStoppedAt(data.overtimeStoppedAt || null);
+    });
+
+    return () => unsubscribeOps();
+  }, [currentBranch, isDisplayRoute]);
+
+  // 3. Hydrate cached historical tickets from IndexedDB immediately (0 Firestore reads)
+  //    Only on routes that benefit from historical tickets (Dashboard, Reports, Performance)
+  useEffect(() => {
+    if (isDisplayRoute || isMechanicRoute || isStorageRoute || isSettingsRoute) {
+      return;
+    }
+    let cancelled = false;
+    readCachedBranchTickets(currentBranch).then((cached) => {
+      if (!cancelled && cached && cached.length > 0) {
+        setHistoryTickets(cached);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentBranch,
+    isDisplayRoute,
+    isMechanicRoute,
+    isStorageRoute,
+    isSettingsRoute,
+  ]);
+
+  // 4. Incremental Delta Sync for Historical Tickets (on demand for Reports / Performance / Debrief / DealPOS import)
+  const handleSyncHistory = useCallback(
+    async (forceFull: boolean = false) => {
+      setIsSyncingHistory(true);
+      try {
+        const synced = await syncBranchTickets(currentBranch, { forceFull });
+        setHistoryTickets(synced);
+        hasSyncedHistoryRef.current = true;
+      } catch (err) {
+        console.error("Failed to sync branch historical tickets:", err);
+      } finally {
+        setIsSyncingHistory(false);
+      }
+    },
+    [currentBranch],
+  );
+
+  // Trigger incremental history sync when visiting Reports or Performance
+  useEffect(() => {
+    if (!isReportsRoute && !isPerformanceRoute) return;
+    handleSyncHistory(false);
+  }, [isReportsRoute, isPerformanceRoute, handleSyncHistory]);
+
+  // Keep local historyTickets immediately up-to-date when any ticket is mutated locally (e.g. write-offs)
+  useEffect(() => {
+    return subscribeLocalTicketMutations((ticketId, patch) => {
+      setHistoryTickets((prev) => {
+        if (prev.length === 0) return prev;
+        let changed = false;
+        const next = prev.map((t) => {
+          if (t.id !== ticketId) return t;
+          changed = true;
+          const updated: any = {
+            ...t,
+            timestamps: { ...(t.timestamps || {}) },
+          };
+          for (const [k, v] of Object.entries(patch)) {
+            if (k.startsWith("timestamps.")) {
+              updated.timestamps[k.slice("timestamps.".length)] = v;
+            } else if (v === "__DELETE_FIELD__") {
+              delete updated[k];
+            } else {
+              updated[k] = v;
+            }
+          }
+          return updated as Ticket;
+        });
+        return changed ? next : prev;
+      });
+    });
+  }, []);
+
+  // 5. Mechanics & Services (cached getDocs instead of permanent onSnapshot; skipped on TV Display)
+  useEffect(() => {
+    if (isDisplayRoute || isStorageRoute) return;
+    let cancelled = false;
+    const forceRefresh = isSettingsRoute;
+
+    fetchMechanicsCached(forceRefresh).then((list) => {
+      if (!cancelled) setMechanics(list);
+    });
+    if (!isPerformanceRoute) {
+      fetchServicesCached(forceRefresh).then((list) => {
+        if (!cancelled) setServices(list);
       });
     }
 
     return () => {
-      unsubscribeTickets();
-      unsubscribeMechanics();
-      unsubscribeServices();
-      unsubscribeCustomers();
-      unsubscribeStorage();
-      unsubscribeIgnoredDealpos();
-      unsubscribeOps();
+      cancelled = true;
     };
-  }, [currentBranch]);
+  }, [isDisplayRoute, isStorageRoute, isSettingsRoute, isPerformanceRoute]);
 
-  // Fetch DealPOS parked orders for backfilling GUIDs
+  // 6. Customers (ONLY loaded on Dashboard, Storage, Settings — via IndexedDB + delta sync)
   useEffect(() => {
-    if (!currentBranch) {
-      setDealposOrders([]);
+    const needsCustomers =
+      isDashboardRoute || isStorageRoute || isSettingsRoute;
+    if (!needsCustomers) return;
+
+    let cancelled = false;
+    readCachedCustomers().then((cached) => {
+      if (!cancelled && cached && cached.length > 0) {
+        setCustomers(cached);
+      }
+    });
+
+    if (!hasSyncedCustomersRef.current || isSettingsRoute) {
+      hasSyncedCustomersRef.current = true;
+      syncCustomersCached(false)
+        .then((synced) => {
+          if (!cancelled) setCustomers(synced);
+        })
+        .catch((err) => console.error("Failed syncing customers:", err));
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDashboardRoute, isStorageRoute, isSettingsRoute]);
+
+  // 7. Storage Slots (ONLY subscribed on PIK 2 when visiting /storage or /reports)
+  useEffect(() => {
+    if (currentBranch !== "pik") {
+      setStorageSlots([]);
+      return;
+    }
+    if (!isStorageRoute && !isReportsRoute) return;
+
+    const unsubscribeStorage = subscribeToStorage((slots) => {
+      setStorageSlots(slots);
+      if (slots.length === 0) initializeStorageSlots();
+    });
+    return () => unsubscribeStorage();
+  }, [currentBranch, isStorageRoute, isReportsRoute]);
+
+  // 8. Ignored DealPOS IDs (ONLY loaded on Dashboard via IndexedDB + delta sync)
+  useEffect(() => {
+    if (!isDashboardRoute) return;
+    let cancelled = false;
+
+    readCachedIgnoredDealpos().then((cached) => {
+      if (!cancelled && cached) {
+        setIgnoredDealposIds(cached);
+      }
+    });
+
+    if (!hasSyncedIgnoredRef.current) {
+      hasSyncedIgnoredRef.current = true;
+      syncIgnoredDealposCached(false)
+        .then((synced) => {
+          if (!cancelled) setIgnoredDealposIds(synced);
+        })
+        .catch((err) => console.error("Failed syncing ignored DealPOS:", err));
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDashboardRoute]);
+
+  // Merge historical tickets + live tickets (live tickets always override stale cached docs)
+  const branchTickets = useMemo(() => {
+    if (historyTickets.length === 0) return liveTickets;
+    const map = new Map<string, Ticket>();
+    historyTickets.forEach((t) => {
+      if (t.branch === currentBranch) map.set(t.id, t);
+    });
+    liveTickets.forEach((t) => {
+      if (t.branch === currentBranch) map.set(t.id, t);
+    });
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        new Date(b.timestamps?.arrival || 0).getTime() -
+        new Date(a.timestamps?.arrival || 0).getTime(),
+    );
+  }, [historyTickets, liveTickets, currentBranch]);
+
+  // Check if any live ticket actually needs DealPOS GUID -> OrderNumber backfill
+  const hasTicketsNeedingBackfill = useMemo(() => {
+    return liveTickets.some((t) => {
+      if (!t.dealposOrderId) return false;
+      if (t.dealposOrderNumber && t.dealposOrderNumber !== "Terhubung") return false;
+      if (backfilledTicketIdsRef.current.has(t.id)) return false;
+      const cleanId = String(t.dealposOrderId).trim().replace(/^#+/, "");
+      return (
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          cleanId,
+        ) || cleanId.length > 20
+      );
+    });
+  }, [liveTickets]);
+
+  // Fetch DealPOS parked orders ONLY on Dashboard and ONLY when a ticket needs GUID backfill
+  useEffect(() => {
+    if (!isDashboardRoute || !hasTicketsNeedingBackfill) {
       return;
     }
     const fetchOrders = async () => {
       try {
         const res = await fetch(`/api/dealpos?branch=${currentBranch}`);
         if (res.ok) {
-          const rawData = await res.json();
+          const parsed = await res.json();
+          const rawData = Array.isArray(parsed)
+            ? parsed
+            : parsed?.Data || parsed?.data || [];
           const formatted: any[] = [];
           const seenItems = new Set<string>();
 
-          for (const entry of (Array.isArray(rawData) ? rawData : [])) {
+          for (const entry of Array.isArray(rawData) ? rawData : []) {
             const rawNum = entry.Number || entry.ParkLabel || "";
-            const formattedNum = rawNum ? (String(rawNum).startsWith("#") ? String(rawNum) : `#${String(rawNum)}`) : "";
+            const formattedNum = rawNum
+              ? String(rawNum).startsWith("#")
+                ? String(rawNum)
+                : `#${String(rawNum)}`
+              : "";
             const orderId = formattedNum || entry.OrderID;
             if (!orderId) continue;
 
@@ -235,8 +435,14 @@ function App() {
 
             formatted.push({
               OrderID: entry.OrderID || "",
-              Customer: entry.Customer?.Name || entry.CustomerName || "Walk-In Customer",
-              Phone: entry.Phone || entry.Contact || entry.CustomerContact || entry.CustomerMobile || "",
+              Customer:
+                entry.Customer?.Name || entry.CustomerName || "Walk-In Customer",
+              Phone:
+                entry.Phone ||
+                entry.Contact ||
+                entry.CustomerContact ||
+                entry.CustomerMobile ||
+                "",
               ParkLabel: entry.ParkLabel || "",
               Created: entry.Created || "",
               Number: entry.Number || entry.ParkLabel || "",
@@ -253,36 +459,34 @@ function App() {
     fetchOrders();
     const interval = setInterval(fetchOrders, 180000);
     return () => clearInterval(interval);
-  }, [currentBranch]);
+  }, [currentBranch, isDashboardRoute, hasTicketsNeedingBackfill]);
 
-  // Backfill older tickets missing dealposOrderNumber
+  // Backfill live tickets missing dealposOrderNumber (Dashboard only)
   useEffect(() => {
-    if (!tickets || tickets.length === 0) return;
+    if (!isDashboardRoute || !liveTickets || liveTickets.length === 0) return;
 
-    tickets.forEach(async (t) => {
-      // 1. Must have a dealposOrderId
+    liveTickets.forEach(async (t) => {
       if (!t.dealposOrderId) return;
-
-      // 2. Must not have a valid dealposOrderNumber already
       if (t.dealposOrderNumber && t.dealposOrderNumber !== "Terhubung") return;
-
-      // 3. Skip if we already attempted to backfill this ticket in this session
       if (backfilledTicketIdsRef.current.has(t.id)) return;
 
       const id = String(t.dealposOrderId).trim();
       const cleanId = id.replace(/^#+/, "");
-      const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId) || cleanId.length > 20;
+      const isGuid =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          cleanId,
+        ) || cleanId.length > 20;
 
       let targetOrderNumber = "";
 
       if (!isGuid && cleanId) {
-        // Simple case: dealposOrderId itself contains the clean human-readable order number (e.g. 26.06.00206)
         targetOrderNumber = cleanId;
       } else if (isGuid && dealposOrders.length > 0) {
-        // GUID case: let's match it against the fetched dealposOrders
-        const match = dealposOrders.find(o => o.OrderID === id);
+        const match = dealposOrders.find((o) => o.OrderID === id);
         if (match) {
-          const matchedNum = (match.Number || match.ParkLabel || "").replace(/^#+/, "").trim();
+          const matchedNum = (match.Number || match.ParkLabel || "")
+            .replace(/^#+/, "")
+            .trim();
           if (matchedNum) {
             targetOrderNumber = matchedNum;
           }
@@ -290,12 +494,13 @@ function App() {
       }
 
       if (targetOrderNumber && targetOrderNumber !== t.dealposOrderNumber) {
-        // Record that we are backfilling this ticket ID to prevent double-writes
         backfilledTicketIdsRef.current.add(t.id);
         try {
-          console.log(`[Backfill] Ticket ${t.id} -> setting dealposOrderNumber to ${targetOrderNumber}`);
+          console.log(
+            `[Backfill] Ticket ${t.id} -> setting dealposOrderNumber to ${targetOrderNumber}`,
+          );
           await updateTicketInCloud(t.id, {
-            dealposOrderNumber: targetOrderNumber
+            dealposOrderNumber: targetOrderNumber,
           });
         } catch (e) {
           console.error(`[Backfill] Failed to update ticket ${t.id}:`, e);
@@ -303,40 +508,13 @@ function App() {
         }
       }
     });
-  }, [tickets, dealposOrders]);
-
-
-
-  const handleBranchSelect = (branch: Branch) => {
-    setCurrentBranch(branch);
-    try {
-      localStorage.setItem("daily_bike_selected_branch", branch);
-    } catch (e) {
-      console.warn("Could not save branch to LocalStorage", e);
-    }
-  };
-
-  const handleSwitchBranch = () => {
-    setCurrentBranch(null);
-    try {
-      localStorage.removeItem("daily_bike_selected_branch");
-    } catch (e) {
-      console.warn("Could not clear branch from LocalStorage", e);
-    }
-  };
-
-  const branchTickets = useMemo(() => {
-    if (!currentBranch) return [];
-    return tickets.filter((t) => t.branch === currentBranch);
-  }, [tickets, currentBranch]);
+  }, [liveTickets, dealposOrders, isDashboardRoute]);
 
   const branchMechanics = useMemo(() => {
-    if (!currentBranch) return [];
     return mechanics.filter((m) => m.branches.includes(currentBranch));
   }, [mechanics, currentBranch]);
 
   const branchServices = useMemo(() => {
-    if (!currentBranch) return [];
     return services.filter((s) => s.branches.includes(currentBranch));
   }, [services, currentBranch]);
 
@@ -357,7 +535,7 @@ function App() {
     return false;
   };
 
-  const addTicket = (
+  const addTicket = async (
     name: string,
     phone: string,
     unit: string,
@@ -369,12 +547,32 @@ function App() {
     serviceSkuCodes?: string[],
     dealposOrderNumber?: string,
   ) => {
-    if (!currentBranch) return;
     if (isActionProhibitedForAdmin()) {
       console.warn("Action blocked: operational state is locked/frozen");
       return;
     }
-    addTicketToCloud(currentBranch, name, phone, unit, svcs, notes, customerId, dealposOrderId, flags, serviceSkuCodes, dealposOrderNumber);
+    const upsertedCustomer = await addTicketToCloud(
+      currentBranch,
+      name,
+      phone,
+      unit,
+      svcs,
+      notes,
+      customerId,
+      dealposOrderId,
+      flags,
+      serviceSkuCodes,
+      dealposOrderNumber,
+    );
+    if (upsertedCustomer) {
+      setCustomers((prev) => {
+        const exists = prev.some((c) => c.id === upsertedCustomer.id);
+        const next = exists
+          ? prev.map((c) => (c.id === upsertedCustomer.id ? upsertedCustomer : c))
+          : [...prev, upsertedCustomer];
+        return next.sort((a, b) => a.name.localeCompare(b.name));
+      });
+    }
   };
 
   const [mechanicPauseWarning, setMechanicPauseWarning] = useState<{
@@ -390,24 +588,25 @@ function App() {
     notes?: string,
     reason?: string,
     followUpResult?: string,
-    followUpPhotoUrl?: string
+    followUpPhotoUrl?: string,
   ) => {
     if (isActionProhibitedForAdmin(id)) {
       console.warn("Action blocked: ticket is locked/frozen");
       return;
     }
-    const ticketToUpdate = tickets.find((t) => t.id === id);
+    const ticketToUpdate = branchTickets.find((t) => t.id === id);
     if (!ticketToUpdate) return;
 
-    const targetMechanic = mechanic || ticketToUpdate.mechanic || ticketToUpdate.overtimeMechanic;
+    const targetMechanic =
+      mechanic || ticketToUpdate.mechanic || ticketToUpdate.overtimeMechanic;
 
     if (status === "active" && targetMechanic) {
-      // Find pre-existing active cards for this mechanic in the same branch
       const existingActiveTickets = branchTickets.filter(
         (t) =>
           t.id !== id &&
           t.status === "active" &&
-          (t.mechanic === targetMechanic || t.overtimeMechanic === targetMechanic)
+          (t.mechanic === targetMechanic ||
+            t.overtimeMechanic === targetMechanic),
       );
 
       if (existingActiveTickets.length > 0) {
@@ -415,7 +614,6 @@ function App() {
           isOpen: true,
           mechanicName: targetMechanic,
           onConfirm: () => {
-            // Pause all other active cards for this mechanic
             existingActiveTickets.forEach((otherTicket) => {
               updateTicketStatusInCloud(
                 otherTicket.id,
@@ -423,10 +621,9 @@ function App() {
                 "pending",
                 undefined,
                 undefined,
-                "Tunda otomatis (memulai pekerjaan lain)"
+                "Tunda otomatis (memulai pekerjaan lain)",
               );
             });
-            // Move selected ticket to active
             updateTicketStatusInCloud(
               id,
               ticketToUpdate,
@@ -435,7 +632,7 @@ function App() {
               notes,
               reason,
               followUpResult,
-              followUpPhotoUrl
+              followUpPhotoUrl,
             );
           },
         });
@@ -451,7 +648,7 @@ function App() {
       notes,
       reason,
       followUpResult,
-      followUpPhotoUrl
+      followUpPhotoUrl,
     );
   };
 
@@ -480,39 +677,96 @@ function App() {
       console.warn("Action blocked: ticket is locked/frozen");
       return;
     }
-    connectTicketToDealposOrderIdInCloud(id, dealposOrderId, customerName, phone, serviceSkuCodes, flags, dealposOrderNumber);
+    connectTicketToDealposOrderIdInCloud(
+      id,
+      dealposOrderId,
+      customerName,
+      phone,
+      serviceSkuCodes,
+      flags,
+      dealposOrderNumber,
+    );
   };
 
-  // Settings Handlers
-  const handleAddMechanic = (name: string, branches: Branch[]) =>
-    addMechanicToCloud(name, branches);
-  const handleUpdateMechanic = (id: string, name: string, branches: Branch[]) =>
-    updateMechanicInCloud(id, name, branches);
-  const handleRemoveMechanic = (id: string) => removeMechanicFromCloud(id);
+  const handleIgnoreDealposId = async (orderId: string) => {
+    await ignoreDealposOrderIdInCloud(orderId);
+    setIgnoredDealposIds((prev) =>
+      prev.includes(orderId) ? prev : [...prev, orderId],
+    );
+  };
 
-  const handleAddService = (name: string, branches: Branch[]) =>
-    addServiceToCloud(name, branches);
-  const handleUpdateService = (id: string, name: string, branches: Branch[]) =>
-    updateServiceInCloud(id, name, branches);
-  const handleRemoveService = (id: string) => removeServiceFromCloud(id);
+  // Settings Handlers (optimistically sync React state so Settings updates instantly without live listeners)
+  const handleAddMechanic = async (name: string, branches: Branch[]) => {
+    const created = await addMechanicToCloud(name, branches);
+    if (created) {
+      setMechanics((prev) => [...prev.filter((m) => m.id !== created.id), created]);
+    }
+  };
+  const handleUpdateMechanic = async (
+    id: string,
+    name: string,
+    branches: Branch[],
+  ) => {
+    await updateMechanicInCloud(id, name, branches);
+    setMechanics((prev) =>
+      prev.map((m) => (m.id === id ? { ...m, name, branches } : m)),
+    );
+  };
+  const handleRemoveMechanic = async (id: string) => {
+    await removeMechanicFromCloud(id);
+    setMechanics((prev) => prev.filter((m) => m.id !== id));
+  };
 
-  const handleUpdateCustomer = (
+  const handleAddService = async (name: string, branches: Branch[]) => {
+    const created = await addServiceToCloud(name, branches);
+    if (created) {
+      setServices((prev) => [...prev, created]);
+    }
+  };
+  const handleUpdateService = async (
+    id: string,
+    name: string,
+    branches: Branch[],
+  ) => {
+    await updateServiceInCloud(id, name, branches);
+    setServices((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, name, branches } : s)),
+    );
+  };
+  const handleRemoveService = async (id: string) => {
+    await removeServiceFromCloud(id);
+    setServices((prev) => prev.filter((s) => s.id !== id));
+  };
+
+  const handleUpdateCustomer = async (
     id: string,
     name: string,
     phone: string,
     bikes: string[],
-  ) => updateCustomerInCloud(id, name, phone, bikes);
-  const handleRemoveCustomer = (id: string) => removeCustomerFromCloud(id);
+  ) => {
+    await updateCustomerInCloud(id, name, phone, bikes);
+    setCustomers((prev) =>
+      prev
+        .map((c) => (c.id === id ? { ...c, name, phone, bikes } : c))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    );
+  };
+  const handleRemoveCustomer = async (id: string) => {
+    await removeCustomerFromCloud(id);
+    setCustomers((prev) => prev.filter((c) => c.id !== id));
+  };
 
   const isStoppingOvertime = useRef(false);
 
   const handleStopOvertime = useCallback(async () => {
-    if (!currentBranch || isStoppingOvertime.current) return;
+    if (isStoppingOvertime.current) return;
     isStoppingOvertime.current = true;
     try {
-      // Clear overtime pre-selected mechanics for all unprocessed queue cards in the Menunggu section
-      const waitingOvertimeTickets = tickets.filter(
-        (t) => t.branch === currentBranch && t.status === "waiting" && t.overtimeMechanic
+      const waitingOvertimeTickets = liveTickets.filter(
+        (t) =>
+          t.branch === currentBranch &&
+          t.status === "waiting" &&
+          t.overtimeMechanic,
       );
       for (const t of waitingOvertimeTickets) {
         await updateTicketInCloud(t.id, { overtimeMechanic: null });
@@ -520,15 +774,14 @@ function App() {
 
       await updateOperationalConfigInCloud(currentBranch, {
         isOvertimeActive: false,
-        isBengkelOpen: false, // End of overtime closes the workshop as well
+        isBengkelOpen: false,
         overtimeStoppedAt: new Date().toISOString(),
       });
     } catch (err) {
       console.error("Failed to stop overtime:", err);
     }
-  }, [currentBranch, tickets]);
+  }, [currentBranch, liveTickets]);
 
-  // Reset the stop lock state when overtime is no longer active
   useEffect(() => {
     if (!isOvertimeActive) {
       isStoppingOvertime.current = false;
@@ -537,177 +790,168 @@ function App() {
 
   // Auto-finish overtime when all selected overtime tickets are finished
   useEffect(() => {
-    if (isOvertimeActive && overtimeTicketIds && overtimeTicketIds.length > 0 && tickets.length > 0 && !isStoppingOvertime.current) {
-      const selectedTickets = tickets.filter(t => overtimeTicketIds.includes(t.id));
+    if (
+      isOvertimeActive &&
+      overtimeTicketIds &&
+      overtimeTicketIds.length > 0 &&
+      liveTickets.length > 0 &&
+      !isStoppingOvertime.current
+    ) {
+      const selectedTickets = liveTickets.filter((t) =>
+        overtimeTicketIds.includes(t.id),
+      );
       if (selectedTickets.length > 0) {
-        // Active overtime tickets are those whose status is 'active', 'waiting', or 'pending'
         const activeOvertimeTickets = selectedTickets.filter(
-          (t) => t.status === "active" || t.status === "waiting" || t.status === "pending"
+          (t) =>
+            t.status === "active" ||
+            t.status === "waiting" ||
+            t.status === "pending",
         );
         if (activeOvertimeTickets.length === 0) {
-          console.log("All selected overtime tickets are completed! Auto-finishing overtime...");
+          console.log(
+            "All selected overtime tickets are completed! Auto-finishing overtime...",
+          );
           handleStopOvertime();
         }
       }
     }
-  }, [tickets, isOvertimeActive, overtimeTicketIds, handleStopOvertime]);
+  }, [liveTickets, isOvertimeActive, overtimeTicketIds, handleStopOvertime]);
+
+  const ensureHistoryLoaded = useCallback(() => {
+    if (!hasSyncedHistoryRef.current && !isSyncingHistory) {
+      handleSyncHistory(false);
+    }
+  }, [handleSyncHistory, isSyncingHistory]);
 
   return (
-    <Router>
-      <Routes>
-        {/* Public Route for Storage Form */}
-        <Route path="/inquiry" element={<StorageFormPage />} />
-
-        {/* Main App Routes */}
-        <Route
-          path="*"
-          element={
-            !currentBranch ? (
-              <BranchSelection onSelect={handleBranchSelect} />
-            ) : (
-              <Layout
+    <>
+      <Layout currentBranch={currentBranch} onSwitchBranch={onSwitchBranch}>
+        <Routes>
+          <Route
+            path="/"
+            element={
+              <Dashboard
+                tickets={branchTickets}
+                mechanics={branchMechanics}
+                services={branchServices}
+                customers={customers}
+                addTicket={addTicket}
+                updateTicketStatus={updateTicketStatus}
+                updateTicketServices={updateTicketServices}
+                connectTicketToDealpos={connectTicketToDealpos}
                 currentBranch={currentBranch}
-                onSwitchBranch={handleSwitchBranch}
-              >
-                <Routes>
-                  <Route
-                    path="/"
-                    element={
-                      <Dashboard
-                        tickets={branchTickets}
-                        mechanics={branchMechanics}
-                        services={branchServices}
-                        customers={customers}
-                        addTicket={addTicket}
-                        updateTicketStatus={updateTicketStatus}
-                        updateTicketServices={updateTicketServices}
-                        connectTicketToDealpos={connectTicketToDealpos}
-                        currentBranch={currentBranch}
-                        ignoredDealposIds={ignoredDealposIds}
-                        onIgnoreDealposId={ignoreDealposOrderIdInCloud}
-                        isBengkelOpen={isBengkelOpen}
-                        isOvertimeActive={isOvertimeActive}
-                        isDebriefInProgress={isDebriefInProgress}
-                        debriefFrozenAt={debriefFrozenAt}
-                        overtimeTicketIds={overtimeTicketIds}
-                        overtimeStoppedAt={overtimeStoppedAt}
-                        onToggleBengkelOpen={async (isOpen) => {
-                          if (isOpen) {
-                            await updateOperationalConfigInCloud(currentBranch, {
-                              isBengkelOpen: true,
-                              isOvertimeActive: false,
-                              isDebriefInProgress: false,
-                              debriefFrozenAt: null,
-                              overtimeTicketIds: [],
-                              overtimeStoppedAt: null,
-                            });
-                          } else {
-                            await updateOperationalConfigInCloud(currentBranch, {
-                              isBengkelOpen: false,
-                              isOvertimeActive: false,
-                              isDebriefInProgress: false,
-                              debriefFrozenAt: null,
-                              overtimeTicketIds: [],
-                              overtimeStoppedAt: null,
-                            });
-                          }
-                        }}
-                        onToggleOvertime={(isOvertime) => toggleOvertimeInCloud(currentBranch, isOvertime)}
-                        onStopOvertime={handleStopOvertime}
-                      />
-                    }
-                  />
-                  <Route
-                    path="/mechanic"
-                    element={
-                      <MechanicMode
-                        tickets={branchTickets}
-                        mechanics={branchMechanics}
-                        services={branchServices}
-                        updateTicketStatus={updateTicketStatus}
-                        updateTicketServices={updateTicketServices}
-                        isDebriefInProgress={isDebriefInProgress}
-                        isBengkelOpen={isBengkelOpen}
-                        isOvertimeActive={isOvertimeActive}
-                        overtimeTicketIds={overtimeTicketIds}
-                        onStopOvertime={handleStopOvertime}
-                      />
-                    }
-                  />
+                ignoredDealposIds={ignoredDealposIds}
+                onIgnoreDealposId={handleIgnoreDealposId}
+                onEnsureHistoryLoaded={ensureHistoryLoaded}
+                isBengkelOpen={isBengkelOpen}
+                isOvertimeActive={isOvertimeActive}
+                isDebriefInProgress={isDebriefInProgress}
+                debriefFrozenAt={debriefFrozenAt}
+                overtimeTicketIds={overtimeTicketIds}
+                overtimeStoppedAt={overtimeStoppedAt}
+                onToggleBengkelOpen={async (isOpen) => {
+                  await updateOperationalConfigInCloud(currentBranch, {
+                    isBengkelOpen: isOpen,
+                    isOvertimeActive: false,
+                    isDebriefInProgress: false,
+                    debriefFrozenAt: null,
+                    overtimeTicketIds: [],
+                    overtimeStoppedAt: null,
+                  });
+                }}
+                onToggleOvertime={(isOvertime) =>
+                  toggleOvertimeInCloud(currentBranch, isOvertime)
+                }
+                onStopOvertime={handleStopOvertime}
+              />
+            }
+          />
+          <Route
+            path="/mechanic"
+            element={
+              <MechanicMode
+                tickets={liveTickets}
+                mechanics={branchMechanics}
+                services={branchServices}
+                updateTicketStatus={updateTicketStatus}
+                updateTicketServices={updateTicketServices}
+                isDebriefInProgress={isDebriefInProgress}
+                isBengkelOpen={isBengkelOpen}
+                isOvertimeActive={isOvertimeActive}
+                overtimeTicketIds={overtimeTicketIds}
+                onStopOvertime={handleStopOvertime}
+              />
+            }
+          />
 
-                  {currentBranch === "pik" && (
-                    <Route
-                      path="/storage"
-                      element={
-                        <StorageMode
-                          slots={storageSlots}
-                          customers={customers}
-                        />
-                      }
-                    />
-                  )}
+          {currentBranch === "pik" && (
+            <Route
+              path="/storage"
+              element={
+                <StorageMode slots={storageSlots} customers={customers} />
+              }
+            />
+          )}
 
-                  <Route
-                    path="/display"
-                    element={
-                      <CustomerDisplay
-                        tickets={branchTickets}
-                        branch={currentBranch}
-                      />
-                    }
-                  />
-                  <Route
-                    path="/reports"
-                    element={
-                      <Reports
-                        tickets={branchTickets}
-                        storageSlots={storageSlots}
-                        currentBranch={currentBranch}
-                        isBengkelOpen={isBengkelOpen}
-                        isOvertimeActive={isOvertimeActive}
-                        isDebriefInProgress={isDebriefInProgress}
-                        debriefFrozenAt={debriefFrozenAt}
-                        overtimeTicketIds={overtimeTicketIds}
-                        overtimeStoppedAt={overtimeStoppedAt}
-                      />
-                    }
-                  />
-                  <Route
-                    path="/performance"
-                    element={
-                      <Performance
-                        tickets={branchTickets}
-                        mechanics={branchMechanics}
-                        currentBranch={currentBranch}
-                      />
-                    }
-                  />
-                  <Route
-                    path="/settings"
-                    element={
-                      <Settings
-                        currentBranch={currentBranch}
-                        mechanics={mechanics}
-                        services={services}
-                        customers={customers}
-                        onAddMechanic={handleAddMechanic}
-                        onUpdateMechanic={handleUpdateMechanic}
-                        onRemoveMechanic={handleRemoveMechanic}
-                        onAddService={handleAddService}
-                        onUpdateService={handleUpdateService}
-                        onRemoveService={handleRemoveService}
-                        onUpdateCustomer={handleUpdateCustomer}
-                        onRemoveCustomer={handleRemoveCustomer}
-                      />
-                    }
-                  />
-                  <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
-              </Layout>
-            )
-          }
-        />
-      </Routes>
+          <Route
+            path="/display"
+            element={
+              <CustomerDisplay tickets={liveTickets} branch={currentBranch} />
+            }
+          />
+          <Route
+            path="/reports"
+            element={
+              <Reports
+                tickets={branchTickets}
+                storageSlots={storageSlots}
+                currentBranch={currentBranch}
+                isBengkelOpen={isBengkelOpen}
+                isOvertimeActive={isOvertimeActive}
+                isDebriefInProgress={isDebriefInProgress}
+                debriefFrozenAt={debriefFrozenAt}
+                overtimeTicketIds={overtimeTicketIds}
+                overtimeStoppedAt={overtimeStoppedAt}
+                isSyncing={isSyncingHistory}
+                onRefreshData={() => handleSyncHistory(true)}
+              />
+            }
+          />
+          <Route
+            path="/performance"
+            element={
+              <Performance
+                tickets={branchTickets}
+                mechanics={branchMechanics}
+                currentBranch={currentBranch}
+                isSyncing={isSyncingHistory}
+                onRefreshData={() => handleSyncHistory(true)}
+              />
+            }
+          />
+          <Route
+            path="/settings"
+            element={
+              <Settings
+                currentBranch={currentBranch}
+                mechanics={mechanics}
+                services={services}
+                customers={customers}
+                onAddMechanic={handleAddMechanic}
+                onUpdateMechanic={handleUpdateMechanic}
+                onRemoveMechanic={handleRemoveMechanic}
+                onAddService={handleAddService}
+                onUpdateService={handleUpdateService}
+                onRemoveService={handleRemoveService}
+                onUpdateCustomer={handleUpdateCustomer}
+                onRemoveCustomer={handleRemoveCustomer}
+              />
+            }
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Layout>
+
       {mechanicPauseWarning && (
         <MechanicPauseWarningModal
           isOpen={mechanicPauseWarning.isOpen}
@@ -716,6 +960,63 @@ function App() {
           onConfirm={mechanicPauseWarning.onConfirm}
         />
       )}
+    </>
+  );
+};
+
+const MainWorkspace: React.FC = () => {
+  const [currentBranch, setCurrentBranch] = useState<Branch | null>(() => {
+    try {
+      return localStorage.getItem(
+        "daily_bike_selected_branch",
+      ) as Branch | null;
+    } catch (e) {
+      console.warn("LocalStorage access failed (Security restricted?)", e);
+      return null;
+    }
+  });
+
+  const handleBranchSelect = (branch: Branch) => {
+    setCurrentBranch(branch);
+    try {
+      localStorage.setItem("daily_bike_selected_branch", branch);
+    } catch (e) {
+      console.warn("Could not save branch to LocalStorage", e);
+    }
+  };
+
+  const handleSwitchBranch = () => {
+    setCurrentBranch(null);
+    try {
+      localStorage.removeItem("daily_bike_selected_branch");
+    } catch (e) {
+      console.warn("Could not clear branch from LocalStorage", e);
+    }
+  };
+
+  if (!currentBranch) {
+    return <BranchSelection onSelect={handleBranchSelect} />;
+  }
+
+  return (
+    <BranchWorkspace
+      key={currentBranch}
+      currentBranch={currentBranch}
+      onSwitchBranch={handleSwitchBranch}
+    />
+  );
+};
+
+function App() {
+  return (
+    <Router>
+      <Routes>
+        {/* Public Route for Storage Form — mounts with ZERO Firestore reads */}
+        <Route path="/inquiry" element={<StorageFormPage />} />
+
+        {/* Main App Routes */}
+        <Route path="*" element={<MainWorkspace />} />
+      </Routes>
     </Router>
   );
 }

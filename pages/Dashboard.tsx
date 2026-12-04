@@ -75,6 +75,7 @@ interface DashboardProps {
   currentBranch: any;
   ignoredDealposIds?: string[];
   onIgnoreDealposId?: (orderId: string) => void;
+  onEnsureHistoryLoaded?: () => void;
   isBengkelOpen?: boolean;
   isOvertimeActive?: boolean;
   isDebriefInProgress?: boolean;
@@ -98,6 +99,7 @@ const Dashboard: React.FC<DashboardProps> = ({
   currentBranch,
   ignoredDealposIds = [],
   onIgnoreDealposId,
+  onEnsureHistoryLoaded,
   isBengkelOpen = true,
   isOvertimeActive = false,
   isDebriefInProgress = false,
@@ -242,6 +244,7 @@ const Dashboard: React.FC<DashboardProps> = ({
           onClick={() => {
             const isActionDisabled = isOvertimeActive || !!debriefFrozenAt || isDebriefInProgress || (!isBengkelOpen && !isOvertimeActive);
             if (isActionDisabled) return;
+            onEnsureHistoryLoaded?.();
             setIsAddModalOpen(true);
           }}
           disabled={isOvertimeActive || !!debriefFrozenAt || isDebriefInProgress || (!isBengkelOpen && !isOvertimeActive)}
@@ -331,7 +334,12 @@ const Dashboard: React.FC<DashboardProps> = ({
           ) : isBengkelOpen ? (
             <div className="flex items-center gap-2">
               <button
-                onClick={() => setIsDebriefModalOpen(true)}
+                onClick={() => {
+                  if (new Date().getDate() === 28) {
+                    onEnsureHistoryLoaded?.();
+                  }
+                  setIsDebriefModalOpen(true);
+                }}
                 className={`px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest shadow flex items-center gap-1.5 transition-all ${
                   isDebriefInProgress
                     ? "bg-amber-600 hover:bg-amber-700 text-white animate-pulse"

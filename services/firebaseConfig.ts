@@ -1,6 +1,11 @@
 
 import { initializeApp } from 'firebase/app';
-import { getFirestore } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 
 // Cast import.meta to any to avoid TypeScript errors when Vite types aren't loaded
@@ -21,7 +26,16 @@ let storage: any = null;
 if (firebaseConfig.apiKey && firebaseConfig.projectId) {
   try {
     const app = initializeApp(firebaseConfig);
-    db = getFirestore(app);
+    try {
+      db = initializeFirestore(app, {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      });
+    } catch (cacheError) {
+      console.warn("Firestore persistent cache unavailable, falling back to default:", cacheError);
+      db = getFirestore(app);
+    }
     storage = getStorage(app);
     storage.maxUploadRetryTime = 5000; // Fail quickly (5s) instead of waiting forever for CORS/Permissions
     console.log("🔥 Firebase initialized successfully.");
